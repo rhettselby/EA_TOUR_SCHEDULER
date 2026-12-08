@@ -19,6 +19,7 @@ from selenium.webdriver.chrome.options import Options
 from dotenv import load_dotenv
 load_dotenv()
 from .models import Guest, Tour
+from . import chrome_cleanup
 from gsheets.services import update_sheet
 USERNAME = os.environ.get('BOOKED_USERNAME')
 PASSWORD = os.environ.get('BOOKED_PASSWORD')
@@ -176,9 +177,26 @@ def scrape_guest_details(driver, resid):
 
 ####Webscraper Function
 
-@shared_task
+#A scrape normally takes a minute or two. The soft limit raises inside the task
+#so the finally block still shuts Chrome down; the hard limit kills the worker
+#child if even that hangs, and the next run's stale-process sweep collects
+#whatever it left behind.
+SCRAPER_SOFT_TIME_LIMIT = 10 * 60
+SCRAPER_TIME_LIMIT = 15 * 60
+
+
+@shared_task(soft_time_limit=SCRAPER_SOFT_TIME_LIMIT, time_limit=SCRAPER_TIME_LIMIT)
 def TourScraper():
+    driver = None
+    service = None
+    profile_dir = None
     try:
+        #Chrome left running by an earlier scrape that was killed before cleanup
+        stale = chrome_cleanup.kill_stale_chrome(max_age=SCRAPER_TIME_LIMIT)
+        if stale:
+            print(f"killed {stale} chrome processes left over from earlier scrapes")
+        chrome_cleanup.remove_stale_profiles(max_age=SCRAPER_TIME_LIMIT)
+
         OASA_website = 'https://tours.engineering.ucla.edu/Web/index.php?redirect='
 
         options = Options()
@@ -194,7 +212,7 @@ def TourScraper():
 
         #fresh profile per run: a profile left behind by a killed run makes
         #Chrome exit during startup, and stale ones pile up in /tmp
-        profile_dir = tempfile.mkdtemp(prefix="chrome-profile-")
+        profile_dir = tempfile.mkdtemp(prefix=chrome_cleanup.PROFILE_PREFIX)
         options.add_argument(f"--user-data-dir={profile_dir}")
 
         #send the chromedriver log to the container's stdout so the reason
@@ -203,14 +221,15 @@ def TourScraper():
         if os.environ.get("CHROMEDRIVER_VERBOSE", "1") != "0":
             service_args.append("--verbose")
 
-        driver = webdriver.Chrome(
-            service=Service(
-                get_chrome_driver_path(),
-                service_args=service_args,
-                log_output=subprocess.STDOUT,
-            ),
-            options=options
+        service = Service(
+            get_chrome_driver_path(),
+            service_args=service_args,
+            log_output=subprocess.STDOUT,
+            #own session, so every Chrome process this run starts can be found
+            #and killed after quit()
+            popen_kw={"start_new_session": True},
         )
+        driver = webdriver.Chrome(service=service, options=options)
         driver.set_page_load_timeout(60)
         driver.get(OASA_website)
 
@@ -355,9 +374,19 @@ def TourScraper():
 
     #ensure driver always quits
     finally:
-        if 'driver' in locals():
-            driver.quit()
-        if 'profile_dir' in locals():
+        if driver is not None:
+            try:
+                driver.quit()
+            except Exception as e:
+                print(f"driver.quit() failed: {e}")
+        #quit() closes the browser, but helper processes can outlive it, and in
+        #the worker container nothing else will ever clean them up
+        process = getattr(service, "process", None)
+        if process is not None:
+            leftover = chrome_cleanup.kill_session(process.pid)
+            if leftover:
+                print(f"killed {leftover} chrome processes still running after quit()")
+        if profile_dir:
             shutil.rmtree(profile_dir, ignore_errors=True)
 
 @shared_task(

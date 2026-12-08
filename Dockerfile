@@ -6,6 +6,7 @@ RUN apt-get update && apt-get install -y \
     gnupg \
     unzip \
     ca-certificates \
+    tini \
     nodejs \
     npm \
     && curl -fsSL https://dl.google.com/linux/linux_signing_key.pub | gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg \
@@ -38,6 +39,16 @@ RUN CHROME_VERSION="$(google-chrome --version | grep -oE '[0-9]+(\.[0-9]+){3}')"
 # Consumed by tours/tasks.py so the browser/driver paths are never guessed.
 ENV CHROME_BIN=/usr/bin/google-chrome \
     CHROMEDRIVER_PATH=/usr/local/bin/chromedriver
+
+# Every Chrome in this image belongs to the scraper, so before each run it may
+# kill Chrome processes an earlier, killed run left behind (tours/chrome_cleanup.py).
+ENV KILL_STALE_CHROME=1
+
+# Railway's start command replaces ENTRYPOINT, so an ENTRYPOINT here would be
+# ignored. Put tini in the Celery Worker start command instead:
+#   tini -- celery -A webscraper_project worker --loglevel=info --concurrency=4
+# Otherwise celery is PID 1, never reaps Chrome's exited helper processes, and
+# they pile up as zombies.
 
 WORKDIR /app
 

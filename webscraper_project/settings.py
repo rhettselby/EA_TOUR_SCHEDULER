@@ -174,15 +174,22 @@ import os
 CELERY_BROKER_URL = os.environ.get("REDIS_URL", "redis://localhost:6379")
 CELERY_RESULT_BACKEND = os.environ.get("REDIS_URL", "redis://localhost:6379")
 
+# Pool children otherwise live until the next deploy, and each one carries
+# Django, ADK, LiteLLM and Selenium. Replace a child after a set number of
+# tasks, or as soon as it finishes a task above the memory cap, so whatever
+# builds up inside it goes back to the OS. The cap is in KiB.
+CELERY_WORKER_MAX_TASKS_PER_CHILD = int(os.environ.get("CELERY_MAX_TASKS_PER_CHILD", 100))
+CELERY_WORKER_MAX_MEMORY_PER_CHILD = int(os.environ.get("CELERY_MAX_MEMORY_PER_CHILD_KB", 750_000))
+
 CELERY_BEAT_SCHEDULE = {
-    'get-tours-every-hour': {
-        'task':'tours.tasks.TourScraper',
-        'schedule': crontab(minute=0, hour=10, day_of_week=1),
-    },
-    'mark-past-tours': {
-        'task': 'tours.tasks.mark_past_tours',
-        'schedule': crontab(minute='*/5'),
-    },
+    #'get-tours-every-hour': {
+        #'task':'tours.tasks.TourScraper',
+        #'schedule': crontab(minute=0, hour=10, day_of_week=1),
+    #},
+    #'mark-past-tours': {
+        #'task': 'tours.tasks.mark_past_tours',
+        #'schedule': crontab(minute='*/5'),
+    #},
 }
 
 
